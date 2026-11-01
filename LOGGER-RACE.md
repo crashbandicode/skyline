@@ -34,8 +34,14 @@ Proven:
   card's `subsdk9` (`9959ecb1…`) and `main.npdm` (`09538851…`).
 - The patch applies cleanly and builds: `subsdk9` `ca627e6a…` (47,893 B), same 9 upstream warnings.
 - Stock Skyline reproduces the race on demand in Eden (W6 run s71: unmapped reads within 90 ms, then a hang).
+- Eden, card plugin set (16 NROs), stress 2 × 10,000 lines (2026-11-01):
 
-Pending (W10): the patched `subsdk9` under the same stress in Eden. Not run or recorded yet.
+  | Skyline | Lines delivered | Unmapped reads | Garbage strings | Outcome |
+  | --- | --- | --- | --- | --- |
+  | stock `9959ecb1…` | 7,364 / 9,802 (+581 duplicates); 105 / 933 | 38 (16 writes); 290 (127 below 0x1000) | 1,414; 37 | hang; guest panic |
+  | patched `ca627e6a…` | 10,000 / 10,000 in order (×2 runs) | 0 | 0 | Training → match → results → CSS, 60 fps |
+
+  Plugin install lines unchanged; 17/17 plugin mains finish. Not run on a console.
 
 ## Reproduce
 
@@ -44,5 +50,5 @@ Arrange  Eden profile with the stock subsdk9 (9959ecb1…) and a plugin that sta
          cores 1 and 2 (the logger thread's ideal core is 0; writers sharing core 0 did not reproduce it).
 Act      each thread: 10,000 × skyline_tcp_send_raw(line, len), tight loop, while the logger thread drains.
 Assert   stock: Eden logs unmapped reads below 0x1000 (1,130 in s71) and empty/garbage OutputDebugString
-         within ~90 ms, then the game hangs.   logger-mutex: expected zero (pending W10, see above).
+         within ~90 ms, then the game hangs.   logger-mutex: zero, every line delivered once, in order.
 ```
