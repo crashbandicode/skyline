@@ -89,6 +89,9 @@ Result nn_ro_init() {
 }
 
 void skyline_main() {
+    // the log queue's lock first: A64HookFunction logs before the logger object exists
+    skyline::logger::InitializeQueue();
+
     // populate our own process handle
     envSetOwnProcessHandle(skyline::proc_handle::Get());
 

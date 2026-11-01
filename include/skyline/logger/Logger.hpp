@@ -11,6 +11,13 @@ namespace skyline::logger {
 class Logger;
 extern Logger* s_Instance;
 
+#ifndef NOLOG
+// Initializes the lock of the message queue. Must run before the first Log/LogFormat (first thing in skyline_main).
+void InitializeQueue();
+#else
+inline void InitializeQueue() {}
+#endif
+
 class Logger {
    public:
     virtual void Initialize() = 0;

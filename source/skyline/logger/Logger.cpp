@@ -14,6 +14,13 @@ Logger* s_Instance;
 
 std::queue<char*>* g_msgQueue = nullptr;
 
+// Guards g_msgQueue. Log/LogFormat push on the caller's thread (any plugin thread, e.g. skyline_tcp_send_raw), and the
+// logger thread pops in Flush; std::queue is not thread-safe. Recursive, so the exception handler can still log on a
+// thread that faulted inside the critical section, as it could before the lock existed.
+static nn::os::MutexType g_msgQueueMutex __attribute__((aligned(8)));
+
+void InitializeQueue() { nn::os::InitializeMutex(&g_msgQueueMutex, true, 0); }
+
 void ThreadMain(void* arg) {
     Logger* t = (Logger*)arg;
 
@@ -52,9 +59,24 @@ void Logger::SendRawFormat(const char* format, ...) {
 }
 
 void AddToQueue(char* data) {
+    nn::os::LockMutex(&g_msgQueueMutex);
     if (!g_msgQueue) g_msgQueue = new std::queue<char*>();
 
     g_msgQueue->push(data);
+    nn::os::UnlockMutex(&g_msgQueueMutex);
+}
+
+// Takes the oldest line under the lock. Returns false when the queue is empty or not created yet.
+static bool TakeFromQueue(char** data) {
+    bool taken = false;
+    nn::os::LockMutex(&g_msgQueueMutex);
+    if (g_msgQueue && !g_msgQueue->empty()) {
+        *data = g_msgQueue->front();
+        g_msgQueue->pop();
+        taken = true;
+    }
+    nn::os::UnlockMutex(&g_msgQueueMutex);
+    return taken;
 }
 
 bool Logger::ShouldFlush() {
@@ -63,14 +85,14 @@ bool Logger::ShouldFlush() {
 
 void Logger::Flush() {
     if (!this->ShouldFlush()) return;
-    if (!g_msgQueue) return;
 
-    while (!g_msgQueue->empty()) {
-        auto data = g_msgQueue->front();
+    // The lock is held only while a line is taken; the send (svcOutputDebugString, TCP) and the delete run unlocked.
+    char* data = nullptr;
+    while (TakeFromQueue(&data)) {
+        if (!data) continue;
 
         SendRaw(data, strlen(data));
         delete[] data;
-        g_msgQueue->pop();
     }
 }
 
