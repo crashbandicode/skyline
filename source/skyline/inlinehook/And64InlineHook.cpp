@@ -200,7 +200,13 @@ static bool __fix_cond_comp_test_branch(instruction inprwp, instruction inprxp, 
     }      // if
 
     intptr_t current_idx = ctxp->get_and_set_current_index(*inprxp, *outprx);
-    int64_t absolute_addr = reinterpret_cast<int64_t>(*inprxp) + ((ins & ~lmask) >> (lsb - 2u));
+    // The immediate is signed (imm19 for b.cond/cbz/cbnz at bits 23:5, imm14 for tbz/tbnz at bits 18:5).
+    // Shift it up to bit 31 and arithmetic-shift back down so backward branches keep their sign.
+    // Sign extension ported from ozone (WuBoytH), exlaunch/source/lib/hook/nx64/hook_impl.cpp, MIT (Rprop And64InlineHook).
+    const uint32_t imm_msb = (lmask == lmask2) ? 18u : 23u;
+    const int64_t branch_offset =
+        static_cast<int64_t>(static_cast<int32_t>(ins << (31u - imm_msb)) >> (31u - imm_msb + lsb - 2u)) & ~3;
+    int64_t absolute_addr = reinterpret_cast<int64_t>(*inprxp) + branch_offset;
     int64_t new_pc_offset = static_cast<int64_t>(absolute_addr - reinterpret_cast<int64_t>(*outprx)) >> 2;  // shifted
     bool special_fix_type = ctxp->is_in_fixing_range(absolute_addr);
     if (!special_fix_type && llabs(new_pc_offset) >= (~lmask >> (lsb + 1))) {
@@ -287,8 +293,10 @@ static bool __fix_loadlit(instruction inprwp, instruction inprxp, instruction ou
     }      // if
 
     intptr_t current_idx = ctxp->get_and_set_current_index(*inprxp, *outprx);
+    // & ~3u made the int32 unsigned, so backward targets landed 4 GiB forward.
     int64_t absolute_addr =
-        reinterpret_cast<int64_t>(*inprxp) + ((static_cast<int32_t>(ins << msb) >> (msb + lsb - 2u)) & ~3u);
+        reinterpret_cast<int64_t>(*inprxp) +
+        static_cast<int64_t>((static_cast<int32_t>(ins << msb) >> (msb + lsb - 2u)) & ~3);
     int64_t new_pc_offset = static_cast<int64_t>(absolute_addr - reinterpret_cast<int64_t>(*outprx)) >> 2;  // shifted
     bool special_fix_type = ctxp->is_in_fixing_range(absolute_addr);
     // special_fix_type may encounter issue when there are mixed data and code
@@ -317,7 +325,8 @@ static bool __fix_loadlit(instruction inprwp, instruction inprxp, instruction ou
         }
         ctxp->reset_current_ins(current_idx, *outprx);
 
-        (*outprw)[0] = (static_cast<uint32_t>(new_pc_offset << lsb) & ~mask) | (ins & lmask);
+        // Mask only the immediate so negative offsets cannot alter the load opcode.
+        (*outprw)[0] = (static_cast<uint32_t>(new_pc_offset << lsb) & ~lmask) | (ins & lmask);
         ++(*outprx);
         ++(*outprw);
     }  // if
@@ -349,8 +358,10 @@ static bool __fix_pcreladdr(instruction inprwp, instruction inprxp, instruction 
         case op_adr: {
             current_idx = ctxp->get_and_set_current_index(*inprxp, *outprx);
             int64_t lsb_bytes = static_cast<uint32_t>(ins << 1u) >> 30u;
-            int64_t absolute_addr = reinterpret_cast<int64_t>(*inprxp) +
-                                    (((static_cast<int32_t>(ins << msb) >> (msb + lsb - 2u)) & ~3u) | lsb_bytes);
+            int64_t absolute_addr =
+                reinterpret_cast<int64_t>(*inprxp) +
+                (static_cast<int64_t>((static_cast<int32_t>(ins << msb) >> (msb + lsb - 2u)) & ~3) |
+                 lsb_bytes);
             int64_t new_pc_offset = static_cast<int64_t>(absolute_addr - reinterpret_cast<int64_t>(*outprx));
             bool special_fix_type = ctxp->is_in_fixing_range(absolute_addr);
             if (!special_fix_type && llabs(new_pc_offset) >= (max_val >> 1)) {
@@ -378,45 +389,34 @@ static bool __fix_pcreladdr(instruction inprwp, instruction inprxp, instruction 
                 }      // if
 
                 // the lsb_bytes will never be changed, so we can use lmask to keep it
-                (*outprw)[0] = (static_cast<uint32_t>(new_pc_offset << (lsb - 2u)) & fmask) | (ins & lmask);
+                // Encode immhi only; immlo remains unchanged and must not spill into Rd.
+                (*outprw)[0] =
+                    (static_cast<uint32_t>((new_pc_offset >> 2) << lsb) & ~lmask) | (ins & lmask);
                 ++(*outprw);
                 ++(*outprx);
             }  // if
         } break;
         case op_adrp: {
-            current_idx = ctxp->get_and_set_current_index(*inprxp, *outprw);
+            current_idx = ctxp->get_and_set_current_index(*inprxp, *outprx);
             int32_t lsb_bytes = static_cast<uint32_t>(ins << 1u) >> 30u;
             int64_t absolute_addr =
                 (reinterpret_cast<int64_t>(*inprxp) & ~0xfffll) +
-                ((((static_cast<int32_t>(ins << msb) >> (msb + lsb - 2u)) & ~3u) | lsb_bytes) << 12);
+                (static_cast<int64_t>(((static_cast<int32_t>(ins << msb) >> (msb + lsb - 2u)) & ~3) | lsb_bytes) *
+                 4096);
             skyline::logger::s_Instance->LogFormat("[And64InlineHook] ins = 0x%.8X, pc = %p, abs_addr = %p", ins,
                                                    *inprxp, reinterpret_cast<int64_t*>(absolute_addr));
-            if (ctxp->is_in_fixing_range(absolute_addr)) {
-                intptr_t ref_idx = ctxp->get_ref_ins_index(absolute_addr /* & ~3ull*/);
-                if (ref_idx > current_idx) {
-                    // the bottom 12 bits of absolute_addr are masked out,
-                    // so ref_idx must be less than or equal to current_idx!
-                    skyline::logger::s_Instance->Log(
-                        "[And64InlineHook] ref_idx must be less than or equal to current_idx!\n");
-                }  // if
-
-                // *absolute_addr may be changed due to relocation fixing
-                skyline::logger::s_Instance->Log("What is the correct way to fix this?\n");
-                *(*outprw)++ = ins;  // 0x90000000u;
-                (*outprx)++;
-            } else {
-                if ((reinterpret_cast<uint64_t>(*outprx + 2) & 7u) != 0u) {
-                    (*outprw)[0] = A64_NOP;
-                    ctxp->reset_current_ins(current_idx, ++(*outprx));
-                    ++*(outprw);
-                }  // if
-
-                (*outprw)[0] = 0x58000000u | (((8u >> 2u) << lsb) & ~mask) | (ins & rmask);  // LDR #0x8
-                (*outprw)[1] = 0x14000003u;                                                  // B #0xc
-                memcpy(*outprw + 2, &absolute_addr, sizeof(absolute_addr));                  // potential overflow?
-                *outprw += 4;
-                *outprx += 4;
+            // ADRP produces a page address, not a reference to a relocated instruction.
+            if ((reinterpret_cast<uint64_t>(*outprx + 2) & 7u) != 0u) {
+                (*outprw)[0] = A64_NOP;
+                ctxp->reset_current_ins(current_idx, ++(*outprx));
+                ++*(outprw);
             }  // if
+
+            (*outprw)[0] = 0x58000000u | (((8u >> 2u) << lsb) & ~mask) | (ins & rmask);  // LDR #0x8
+            (*outprw)[1] = 0x14000003u;                                                  // B #0xc
+            memcpy(*outprw + 2, &absolute_addr, sizeof(absolute_addr));                  // potential overflow?
+            *outprw += 4;
+            *outprx += 4;
         } break;
         default:
             return false;
