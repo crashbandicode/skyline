@@ -448,6 +448,22 @@ static void __fix_instructions(uint32_t* __restrict inprw, uint32_t* __restrict 
     uint32_t* const outprx_base = outrxp;
     uint32_t* const outprw_base = outrwp;
 
+    // The site already holds Skyline's own far jump ([NOP] LDR X17, #8; BR X17; .quad target), written by an
+    // earlier hook at this address with this same count. Copy it as-is, minus the alignment NOP: the LDR literal
+    // is relative to itself and BR never falls through, so the .quad words are data and must not be decoded as
+    // instructions (a low word that looks like an LDR literal made __fix_loadlit read a garbage address).
+    // Ported from ozone (WuBoytH), exlaunch/source/lib/hook/nx64/hook_impl.cpp:476-490, MIT (Rprop And64InlineHook).
+    {
+        const int32_t skip = count - 4;
+        if ((skip == 0 || (skip == 1 && inprw[0] == A64_NOP)) && inprw[skip] == 0x58000051u &&
+            inprw[skip + 1] == 0xd61f0220u) {
+            for (int32_t i = 0; i < 4; ++i) outrwp[i] = inprw[skip + i];
+            __flush_cache(outprx_base, 4 * sizeof(uint32_t));
+            __flush_cache(outprw_base, 4 * sizeof(uint32_t));
+            return;
+        }
+    }
+
     while (--count >= 0) {
         if (__fix_branch_imm(&inprw, &inprx, &outrwp, &outrxp, &ctx)) continue;
         if (__fix_cond_comp_test_branch(&inprw, &inprx, &outrwp, &outrxp, &ctx)) continue;

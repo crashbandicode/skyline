@@ -802,12 +802,18 @@ CheckResult check_adrp_intra_block(bool backward_branch) {
                  static_cast<unsigned long long>(actual));
 }
 
-CheckResult inspect_stacked_far_hook(bool nop_led) {
+CheckResult check_stacked_far_hook(bool nop_led) {
     const uintptr_t source_offset = kInputPage + (nop_led ? 0x204 : 0x200);
-    const uintptr_t output_offset = 0x10000000 + (nop_led ? 0x204 : 0x200);
+    const uintptr_t output_offset = 0x10000000 + 0x200;
     constexpr uint64_t target = 0x0000000118020001ull;
     const uint32_t load = 0x58000051u;
     const uint32_t branch = kBranchRegisterX17;
+    const std::array<uint32_t, 4> expected = {
+        load,
+        branch,
+        static_cast<uint32_t>(target),
+        static_cast<uint32_t>(target >> 32),
+    };
     std::vector<uint32_t> words;
     if (nop_led) words.push_back(kNop);
     words.push_back(load);
@@ -822,19 +828,32 @@ CheckResult inspect_stacked_far_hook(bool nop_led) {
     __fix_instructions(fixture.input_rw, fixture.input_rx, static_cast<int32_t>(words.size()),
                        fixture.out_rw, fixture.out_rx);
     const size_t written = fixture.output_words();
-    char summary[256]{};
-    size_t used = static_cast<size_t>(std::snprintf(
-        summary, sizeof(summary), "completed; raw .quad lowword=0x%08x emitted=", words[nop_led ? 3 : 2]));
-    for (size_t i = 0; i < written && i < 10 && used < sizeof(summary); ++i) {
-        used += static_cast<size_t>(std::snprintf(summary + used, sizeof(summary) - used,
-                                                  "%s%08x", i == 0 ? "" : ",", fixture.out_rx[i]));
+    if (written != expected.size()) {
+        return failf("emitted %zu words, expected %zu", written, expected.size());
     }
-    return passf("%s", summary);
+    char alias_detail[128]{};
+    if (!alias_matches(fixture, expected.size(), alias_detail, sizeof(alias_detail))) {
+        return failf("%s", alias_detail);
+    }
+    for (size_t i = 0; i < expected.size(); ++i) {
+        if (fixture.out_rx[i] != expected[i]) {
+            return failf("word[%zu]=0x%08x expected 0x%08x", i, fixture.out_rx[i], expected[i]);
+        }
+    }
+    const uintptr_t output_begin = reinterpret_cast<uintptr_t>(fixture.out_rx);
+    const FlowResult flow = follow_unconditional(
+        output_begin, output_begin, output_begin + expected.size() * sizeof(uint32_t));
+    if (!flow.valid || flow.target != target) {
+        return failf("follow target=0x%llx expected=0x%llx (%s)",
+                     static_cast<unsigned long long>(flow.target),
+                     static_cast<unsigned long long>(target), flow.detail);
+    }
+    return passf("copied far jump; LDR X17/BR X17 target=0x%llx",
+                 static_cast<unsigned long long>(flow.target));
 }
 
 struct TestCase {
     std::string name;
-    bool informational{};
     std::function<CheckResult()> run;
 };
 
@@ -872,7 +891,7 @@ void add_conditional_cases(std::vector<TestCase>& cases) {
                     std::snprintf(name, sizeof(name), "cond.%s.%s.%s.%s", kind.name,
                                   backward ? "backward" : "forward", far ? "far" : "near",
                                   plus4 ? "plus4" : "aligned");
-                    cases.push_back({name, false, [word, source, output, displacement, far] {
+                    cases.push_back({name, [word, source, output, displacement, far] {
                                          return check_conditional_case(word, source, output,
                                                                        displacement, far);
                                      }});
@@ -898,7 +917,7 @@ void add_branch_cases(std::vector<TestCase>& cases) {
                     std::snprintf(name, sizeof(name), "branch.%s.%s.%s.%s", branch.first,
                                   backward ? "backward" : "forward", far ? "far" : "near",
                                   plus4 ? "plus4" : "aligned");
-                    cases.push_back({name, false, [word, source, output, displacement, far, opcode = branch.second] {
+                    cases.push_back({name, [word, source, output, displacement, far, opcode = branch.second] {
                                          return check_branch_case(word, source, output, displacement, far, opcode);
                                      }});
                 }
@@ -923,7 +942,7 @@ void add_literal_cases(std::vector<TestCase>& cases) {
                                   backward ? "backward" : "forward", far ? "far" : "near",
                                   plus4 ? "plus4" : "aligned");
                     const uint8_t seed = static_cast<uint8_t>(0x31u + (&kind - kLiteralKinds) * 13u);
-                    cases.push_back({name, false, [kind, word, source, output, target, far, seed] {
+                    cases.push_back({name, [kind, word, source, output, target, far, seed] {
                                          return check_literal_case(kind, word, source, output, target, far, seed);
                                      }});
                 }
@@ -939,7 +958,7 @@ void add_literal_cases(std::vector<TestCase>& cases) {
             std::snprintf(name, sizeof(name), "literal.%s.forward.near-negative.%s",
                           kind.name, plus4 ? "plus4" : "aligned");
             const uint8_t seed = static_cast<uint8_t>(0x31u + (&kind - kLiteralKinds) * 13u);
-            cases.push_back({name, false, [kind, word, source, output, target, seed] {
+            cases.push_back({name, [kind, word, source, output, target, seed] {
                                  return check_literal_case(kind, word, source, output, target, false, seed);
                              }});
         }
@@ -965,7 +984,7 @@ void add_adr_cases(std::vector<TestCase>& cases) {
                         std::snprintf(name, sizeof(name), "adr.x%u.immlo%lld.%s.%s.%s", rd,
                                       static_cast<long long>(immlo), backward ? "backward" : "forward",
                                       far ? "far" : "near", plus4 ? "plus4" : "aligned");
-                        cases.push_back({name, false, [word, source, output, displacement, far, rd] {
+                        cases.push_back({name, [word, source, output, displacement, far, rd] {
                                              return check_adr_case(word, source, output,
                                                                    displacement, far, rd);
                                          }});
@@ -986,7 +1005,7 @@ void add_adrp_cases(std::vector<TestCase>& cases) {
             char name[128]{};
             std::snprintf(name, sizeof(name), "adrp.pages.%s.%s", pages < 0 ? "backward" : "forward",
                           plus4 ? "plus4" : "aligned");
-        cases.push_back({name, false, [word, source, output, target] {
+        cases.push_back({name, [word, source, output, target] {
                                  return check_adrp_case(word, source, output, target, true, 0);
                              }});
         }
@@ -998,7 +1017,7 @@ void add_adrp_cases(std::vector<TestCase>& cases) {
         const uintptr_t output = own_page_source + kPageSize + (plus4 ? 4 : 0);
         char name[96]{};
         std::snprintf(name, sizeof(name), "adrp.own-page.%s", plus4 ? "plus4" : "aligned");
-        cases.push_back({name, false, [own_page, output, plus4] {
+        cases.push_back({name, [own_page, output, plus4] {
                          return check_adrp_case(own_page, own_page_source, output,
                                                 own_page_source, true, 0);
                          }});
@@ -1012,23 +1031,23 @@ std::vector<TestCase> make_cases() {
     add_literal_cases(cases);
     add_adr_cases(cases);
     add_adrp_cases(cases);
-    cases.push_back({"cond.intra-block-forward-b.eq", false, [] {
+    cases.push_back({"cond.intra-block-forward-b.eq", [] {
                          return check_intra_conditional_block(true);
                      }});
-    cases.push_back({"cond.intra-block-backward-cbnz", false, [] {
+    cases.push_back({"cond.intra-block-backward-cbnz", [] {
                          return check_intra_conditional_block(false);
                      }});
-    cases.push_back({"adrp.intra-backward-branch-to-adrp", false, [] {
+    cases.push_back({"adrp.intra-backward-branch-to-adrp", [] {
                          return check_adrp_intra_block(true);
                      }});
-    cases.push_back({"adrp.intra-forward-branch-to-adrp", false, [] {
+    cases.push_back({"adrp.intra-forward-branch-to-adrp", [] {
                          return check_adrp_intra_block(false);
                      }});
-    cases.push_back({"stacked-far-hook.count4", true, [] {
-                         return inspect_stacked_far_hook(false);
+    cases.push_back({"stacked-far-hook.count4", [] {
+                         return check_stacked_far_hook(false);
                      }});
-    cases.push_back({"stacked-far-hook.count5-nop-led", true, [] {
-                         return inspect_stacked_far_hook(true);
+    cases.push_back({"stacked-far-hook.count5-nop-led", [] {
+                         return check_stacked_far_hook(true);
                      }});
     return cases;
 }
@@ -1038,7 +1057,7 @@ struct ChildReport {
     char detail[512]{};
 };
 
-void write_case_result(const TestCase& test_case, size_t& passes, size_t& failures, size_t& infos) {
+void write_case_result(const TestCase& test_case, size_t& passes, size_t& failures) {
     int pipefd[2]{};
     if (pipe(pipefd) != 0) {
         std::printf("FAIL %s pipe errno=%d\n", test_case.name.c_str(), errno);
@@ -1078,17 +1097,6 @@ void write_case_result(const TestCase& test_case, size_t& passes, size_t& failur
     int status{};
     waitpid(child, &status, 0);
 
-    if (test_case.informational) {
-        if (WIFSIGNALED(status)) {
-            std::printf("INFO %s crash signal=%d\n", test_case.name.c_str(), WTERMSIG(status));
-        } else if (received == sizeof(report)) {
-            std::printf("INFO %s %s\n", test_case.name.c_str(), report.detail);
-        } else {
-            std::printf("INFO %s no result received\n", test_case.name.c_str());
-        }
-        ++infos;
-        return;
-    }
     if (WIFSIGNALED(status)) {
         std::printf("FAIL %s crash signal=%d\n", test_case.name.c_str(), WTERMSIG(status));
         ++failures;
@@ -1114,11 +1122,9 @@ int main() {
     const std::vector<TestCase> cases = make_cases();
     size_t passes = 0;
     size_t failures = 0;
-    size_t infos = 0;
     for (const TestCase& test_case : cases) {
-        write_case_result(test_case, passes, failures, infos);
+        write_case_result(test_case, passes, failures);
     }
-    std::printf("total=%zu pass=%zu fail=%zu info=%zu\n",
-                passes + failures + infos, passes, failures, infos);
+    std::printf("total=%zu pass=%zu fail=%zu\n", cases.size(), passes, failures);
     return failures == 0 ? 0 : 1;
 }
