@@ -235,7 +235,7 @@ static bool __fix_cond_comp_test_branch(instruction inprwp, instruction inprxp, 
             }  // if
         }      // if
 
-        (*outprw)[0] = (static_cast<uint32_t>(new_pc_offset << lsb) & ~lmask) | (ins & lmask);
+        (*outprw)[0] = ((static_cast<uint32_t>(new_pc_offset) << lsb) & ~lmask) | (ins & lmask);
         ++(*outprw);
         ++(*outprx);
     }  // if
@@ -326,7 +326,7 @@ static bool __fix_loadlit(instruction inprwp, instruction inprxp, instruction ou
         ctxp->reset_current_ins(current_idx, *outprx);
 
         // Mask only the immediate so negative offsets cannot alter the load opcode.
-        (*outprw)[0] = (static_cast<uint32_t>(new_pc_offset << lsb) & ~lmask) | (ins & lmask);
+        (*outprw)[0] = ((static_cast<uint32_t>(new_pc_offset) << lsb) & ~lmask) | (ins & lmask);
         ++(*outprx);
         ++(*outprw);
     }  // if
@@ -391,7 +391,7 @@ static bool __fix_pcreladdr(instruction inprwp, instruction inprxp, instruction 
                 // the lsb_bytes will never be changed, so we can use lmask to keep it
                 // Encode immhi only; immlo remains unchanged and must not spill into Rd.
                 (*outprw)[0] =
-                    (static_cast<uint32_t>((new_pc_offset >> 2) << lsb) & ~lmask) | (ins & lmask);
+                    ((static_cast<uint32_t>(new_pc_offset >> 2) << lsb) & ~lmask) | (ins & lmask);
                 ++(*outprw);
                 ++(*outprx);
             }  // if
